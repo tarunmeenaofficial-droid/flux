@@ -1,0 +1,71 @@
+name: CI
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test
+
+  bench:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Loopback benchmark (1 GiB)
+        run: |
+          cargo build --release
+          echo "### Loopback benchmark ($(nproc) vCPU GitHub runner)" >> "$GITHUB_STEP_SUMMARY"
+          ./target/release/flux bench --size-mib 1024 --streams 1,2,4,8 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: flux-linux-x86_64, exe: flux }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: flux-windows-x86_64.exe, exe: flux.exe }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: flux-macos-arm64, exe: flux }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Attach to the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "${{ matrix.name }}"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "FLUX $GITHUB_REF_NAME" --generate-notes -R "$GITHUB_REPOSITORY" || true
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.name }}" --clobber -R "$GITHUB_REPOSITORY"
