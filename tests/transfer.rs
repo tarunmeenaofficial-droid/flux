@@ -1,4 +1,4 @@
-//! End-to-end tests over real TCP on loopback.
+//! End-to-end tests over real TCP on loopback, with and without TLS.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use flux::hash::{hex, sha256};
 use flux::proto::*;
-use flux::{SendOptions, Server, send};
+use flux::{Identity, SendOptions, Server, Trust, send};
 
 const CHUNK: u32 = MIN_CHUNK; // 64 KiB keeps tests fast while exercising many chunks
 
@@ -22,12 +22,23 @@ fn opts(streams: usize) -> SendOptions {
     SendOptions {
         streams,
         chunk_size: CHUNK,
+        trust: Trust::Plain,
         ..Default::default()
     }
 }
 
 fn server(dir: &Path) -> SocketAddr {
     Server::bind("127.0.0.1:0", dir).unwrap().spawn()
+}
+
+fn tls_server(dir: &Path) -> (SocketAddr, Identity) {
+    let id = Identity::generate().unwrap();
+    let addr = Server::bind("127.0.0.1:0", dir)
+        .unwrap()
+        .tls(&id, false)
+        .unwrap()
+        .spawn();
+    (addr, id)
 }
 
 fn part_files(dir: &Path) -> usize {
@@ -41,7 +52,7 @@ fn part_files(dir: &Path) -> usize {
 }
 
 #[test]
-fn roundtrip_edge_sizes_and_stream_counts() {
+fn roundtrip_edge_sizes_stream_counts_and_windows() {
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
     let addr = server(dst.path());
@@ -50,11 +61,19 @@ fn roundtrip_edge_sizes_and_stream_counts() {
         .into_iter()
         .enumerate()
     {
-        for streams in [1, 4, 8] {
-            let name = format!("f{i}-{streams}.bin");
+        for (streams, window) in [(1, 1), (4, 8), (8, 3)] {
+            let name = format!("f{i}-{streams}-{window}.bin");
             let body = data(len, i as u8 + streams as u8);
             fs::write(src.path().join(&name), &body).unwrap();
-            let r = send(&src.path().join(&name), addr, &opts(streams)).unwrap();
+            let r = send(
+                &src.path().join(&name),
+                addr,
+                &SendOptions {
+                    window,
+                    ..opts(streams)
+                },
+            )
+            .unwrap();
             assert_eq!(r.remote_name, name);
             assert_eq!(r.sha256, hex(&sha256(&body)));
             assert_eq!(r.size, len as u64);
@@ -78,6 +97,7 @@ fn interrupted_transfer_resumes_without_resending() {
         addr,
         &SendOptions {
             max_chunks: Some(12),
+            window: 1,
             ..opts(4)
         },
     )
@@ -106,6 +126,7 @@ fn resume_survives_a_receiver_restart() {
             first,
             &SendOptions {
                 max_chunks: Some(10),
+                window: 1,
                 ..opts(2)
             }
         )
@@ -122,7 +143,7 @@ fn resume_survives_a_receiver_restart() {
     while Instant::now() < deadline {
         if let Some(e) = state() {
             let v: serde_json::Value =
-                serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap();
+                serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap_or_default();
             if v["done"]["count"].as_u64().unwrap_or(0) >= 8 {
                 break;
             }
@@ -155,6 +176,128 @@ fn same_name_gets_a_numbered_copy() {
     );
 }
 
+// ---- TLS, pinning and authentication ----
+
+#[test]
+fn tls_transfer_with_pinned_fingerprint() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let (addr, id) = tls_server(dst.path());
+    let body = data(CHUNK as usize * 9 + 5, 11);
+    fs::write(src.path().join("secret.pdf"), &body).unwrap();
+    let o = SendOptions {
+        trust: Trust::Pinned(id.fingerprint()),
+        ..opts(4)
+    };
+    let r = send(&src.path().join("secret.pdf"), addr, &o).unwrap();
+    assert_eq!(r.fingerprint, Some(id.fingerprint()));
+    assert_eq!(fs::read(dst.path().join("secret.pdf")).unwrap(), body);
+}
+
+#[test]
+fn wrong_fingerprint_is_refused_before_any_data() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let (addr, _) = tls_server(dst.path());
+    fs::write(src.path().join("a.bin"), b"hello").unwrap();
+    let impostor = Identity::generate().unwrap().fingerprint();
+    let err = send(
+        &src.path().join("a.bin"),
+        addr,
+        &SendOptions {
+            trust: Trust::Pinned(impostor),
+            ..opts(1)
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("does not match"), "{err:#}");
+    assert!(!dst.path().join("a.bin").exists());
+}
+
+#[test]
+fn trust_on_first_use_remembers_and_detects_a_changed_receiver() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let known = src.path().join("known_hosts");
+    let file = src.path().join("b.bin");
+    fs::write(&file, b"tofu").unwrap();
+    let id = Identity::generate().unwrap();
+    let listener = Server::bind("127.0.0.1:0", dst.path()).unwrap();
+    let addr = listener.local_addr();
+    listener.tls(&id, false).unwrap().spawn();
+
+    let o = SendOptions {
+        trust: Trust::KnownHosts(known.clone()),
+        ..opts(1)
+    };
+    let first = send(&file, addr, &o).unwrap();
+    assert!(first.first_contact);
+    assert!(
+        fs::read_to_string(&known)
+            .unwrap()
+            .contains(&hex(&id.fingerprint()))
+    );
+    let second = send(&file, addr, &o).unwrap();
+    assert!(
+        !second.first_contact,
+        "second run uses the saved fingerprint"
+    );
+
+    // Same address, different identity: must be refused (like SSH's host-key warning).
+    let other = tempfile::tempdir().unwrap();
+    let (addr2, _) = tls_server(other.path());
+    let rewritten = fs::read_to_string(&known)
+        .unwrap()
+        .replace(&addr.to_string(), &addr2.to_string());
+    fs::write(&known, rewritten).unwrap();
+    let err = send(&file, addr2, &o).unwrap_err();
+    assert!(format!("{err:#}").contains("identity changed"), "{err:#}");
+}
+
+#[test]
+fn tls_only_receiver_refuses_plain_senders() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let (addr, _) = tls_server(dst.path());
+    fs::write(src.path().join("c.bin"), b"plain").unwrap();
+    let err = send(&src.path().join("c.bin"), addr, &opts(1)).unwrap_err();
+    assert!(format!("{err:#}").contains("only accepts TLS"), "{err:#}");
+}
+
+#[test]
+fn secret_is_enforced() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let addr = Server::bind("127.0.0.1:0", dst.path())
+        .unwrap()
+        .secret(Some("open sesame".into()))
+        .spawn();
+    let file = src.path().join("d.bin");
+    fs::write(&file, b"guarded").unwrap();
+    for wrong in [None, Some("open sesam".to_string())] {
+        let err = send(
+            &file,
+            addr,
+            &SendOptions {
+                secret: wrong,
+                ..opts(1)
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("secret"), "{err:#}");
+    }
+    send(
+        &file,
+        addr,
+        &SendOptions {
+            secret: Some("open sesame".into()),
+            ..opts(1)
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read(dst.path().join("d.bin")).unwrap(), b"guarded");
+}
+
 // ---- Raw-protocol tests: a misbehaving or malicious sender ----
 
 fn control(addr: SocketAddr) -> TcpStream {
@@ -171,20 +314,28 @@ fn offer(s: &mut TcpStream, id: &str, name: &str, size: u64) -> Ctrl {
             name: name.into(),
             size,
             chunk_size: CHUNK,
+            secret: None,
         },
     )
     .unwrap();
     recv_ctrl(s).unwrap()
 }
 
-fn data_conn(addr: SocketAddr, id: &str) -> TcpStream {
+fn accept_token(reply: Ctrl) -> String {
+    match reply {
+        Ctrl::Accept { token, .. } => token,
+        other => panic!("expected accept, got {other:?}"),
+    }
+}
+
+fn data_conn(addr: SocketAddr, token: &str) -> TcpStream {
     let mut s = TcpStream::connect(addr).unwrap();
     write_hello(&mut s, KIND_DATA).unwrap();
-    s.write_all(id.as_bytes()).unwrap();
+    s.write_all(token.as_bytes()).unwrap();
     s
 }
 
-fn send_chunk(s: &mut TcpStream, index: u64, payload: &[u8], hash: [u8; 32]) -> u8 {
+fn write_chunk(s: &mut TcpStream, index: u64, payload: &[u8], hash: [u8; 32]) {
     s.write_all(
         &ChunkHeader {
             index,
@@ -195,6 +346,9 @@ fn send_chunk(s: &mut TcpStream, index: u64, payload: &[u8], hash: [u8; 32]) -> 
     )
     .unwrap();
     s.write_all(payload).unwrap();
+}
+
+fn status(s: &mut TcpStream) -> u8 {
     let mut st = [0u8; 1];
     s.read_exact(&mut st).unwrap();
     st[0]
@@ -229,39 +383,45 @@ fn path_traversal_and_bad_names_are_refused() {
 }
 
 #[test]
-fn corrupted_and_out_of_range_chunks_are_refused() {
+fn pipelined_acks_and_bad_chunks() {
     let dst = tempfile::tempdir().unwrap();
     let addr = server(dst.path());
-    let body = data(CHUNK as usize * 2, 1);
+    let body = data(CHUNK as usize * 3, 1);
     let mut c = control(addr);
-    assert!(matches!(
-        offer(&mut c, ID, "x.bin", body.len() as u64),
-        Ctrl::Accept { .. }
-    ));
+    let token = accept_token(offer(&mut c, ID, "x.bin", body.len() as u64));
+    let chunks: Vec<&[u8]> = body.chunks(CHUNK as usize).collect();
 
+    // Three chunks in flight at once, the middle one corrupted: acks come back in order.
+    let mut d = data_conn(addr, &token);
+    write_chunk(&mut d, 0, chunks[0], sha256(chunks[0]));
+    write_chunk(&mut d, 1, chunks[1], [0; 32]);
+    write_chunk(&mut d, 2, chunks[2], sha256(chunks[2]));
+    assert_eq!(
+        [status(&mut d), status(&mut d), status(&mut d)],
+        [STATUS_OK, STATUS_BAD_HASH, STATUS_OK]
+    );
+    write_chunk(&mut d, 1, chunks[1], sha256(chunks[1]));
+    assert_eq!(status(&mut d), STATUS_OK, "resent chunk accepted");
+    write_chunk(&mut d, 9, chunks[0], sha256(chunks[0]));
+    assert_eq!(status(&mut d), STATUS_REJECTED, "index out of range");
+}
+
+#[test]
+fn data_without_a_valid_session_token_is_refused() {
+    let dst = tempfile::tempdir().unwrap();
+    let addr = server(dst.path());
+    let mut c = control(addr);
+    let token = accept_token(offer(&mut c, ID, "w.bin", CHUNK as u64));
+    // Knowing the (guessable) transfer id is not enough: the token is random per session.
     let mut d = data_conn(addr, ID);
-    let first = &body[..CHUNK as usize];
-    assert_eq!(
-        send_chunk(&mut d, 0, first, [0; 32]),
-        STATUS_BAD_HASH,
-        "wrong hash"
-    );
-    assert_eq!(
-        send_chunk(&mut d, 0, first, sha256(first)),
-        STATUS_OK,
-        "retry succeeds"
-    );
-    assert_eq!(
-        send_chunk(&mut d, 9, first, sha256(first)),
-        STATUS_REJECTED,
-        "index out of range"
-    );
-
-    // Unknown transfer id on a data connection.
-    let mut d2 = data_conn(addr, "ffffffffffffffffffffffffffffffff");
-    let mut st = [0u8; 1];
-    d2.read_exact(&mut st).unwrap();
-    assert_eq!(st[0], STATUS_REJECTED);
+    assert_eq!(status(&mut d), STATUS_REJECTED);
+    let mut d = data_conn(addr, &"f".repeat(TOKEN_LEN));
+    assert_eq!(status(&mut d), STATUS_REJECTED);
+    // The token dies with its control session.
+    drop(c);
+    std::thread::sleep(Duration::from_millis(100));
+    let mut d = data_conn(addr, &token);
+    assert_eq!(status(&mut d), STATUS_REJECTED);
 }
 
 #[test]
@@ -270,16 +430,11 @@ fn whole_file_hash_mismatch_discards_the_file() {
     let addr = server(dst.path());
     let body = data(CHUNK as usize + 100, 2);
     let mut c = control(addr);
-    assert!(matches!(
-        offer(&mut c, ID, "y.bin", body.len() as u64),
-        Ctrl::Accept { .. }
-    ));
-    let mut d = data_conn(addr, ID);
+    let token = accept_token(offer(&mut c, ID, "y.bin", body.len() as u64));
+    let mut d = data_conn(addr, &token);
     for (i, chunk) in body.chunks(CHUNK as usize).enumerate() {
-        assert_eq!(
-            send_chunk(&mut d, i as u64, chunk, sha256(chunk)),
-            STATUS_OK
-        );
+        write_chunk(&mut d, i as u64, chunk, sha256(chunk));
+        assert_eq!(status(&mut d), STATUS_OK);
     }
     d.write_all(&ChunkHeader::end().encode()).unwrap();
     drop(d);
@@ -300,10 +455,7 @@ fn finish_before_all_chunks_is_an_error() {
     let dst = tempfile::tempdir().unwrap();
     let addr = server(dst.path());
     let mut c = control(addr);
-    assert!(matches!(
-        offer(&mut c, ID, "z.bin", CHUNK as u64 * 3),
-        Ctrl::Accept { .. }
-    ));
+    accept_token(offer(&mut c, ID, "z.bin", CHUNK as u64 * 3));
     send_ctrl(
         &mut c,
         &Ctrl::Finish {

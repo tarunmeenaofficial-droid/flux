@@ -2,9 +2,13 @@
 //!
 //! Every connection starts with a 7-byte hello: `"FLUX"`, protocol version (u16), kind (u8).
 //! * Control connection (kind 0): length-prefixed JSON messages ([`Ctrl`]).
-//! * Data connection (kind 1): 32 ASCII bytes of transfer id, then chunks. Each chunk is a
-//!   44-byte header (index u64, length u32, SHA-256 of the payload) followed by the payload.
-//!   The receiver answers every chunk with one status byte. Index `u64::MAX` ends the stream.
+//! * Data connection (kind 1): the 32-character session token from `Accept`, then chunks. Each
+//!   chunk is a 44-byte header (index u64, length u32, SHA-256 of the payload) followed by the
+//!   payload. The receiver answers every chunk, in order, with one status byte; the sender may
+//!   have several chunks in flight. Index `u64::MAX` ends the stream.
+//!
+//! Either connection may be wrapped in TLS 1.3 (see `tls.rs`); the receiver tells the two apart
+//! by the first byte.
 
 use std::io::{self, Read, Write};
 
@@ -12,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub const MAGIC: &[u8; 4] = b"FLUX";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const KIND_CONTROL: u8 = 0;
 pub const KIND_DATA: u8 = 1;
 
@@ -22,6 +26,7 @@ pub const DEFAULT_CHUNK: u32 = 4 * 1024 * 1024;
 /// Largest control message accepted (resume ranges for a multi-terabyte file still fit).
 pub const MAX_CTRL: u32 = 4 * 1024 * 1024;
 pub const ID_LEN: usize = 32;
+pub const TOKEN_LEN: usize = 32;
 pub const END_OF_STREAM: u64 = u64::MAX;
 
 pub const STATUS_OK: u8 = 0;
@@ -32,16 +37,21 @@ pub const STATUS_REJECTED: u8 = 2;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Ctrl {
-    /// Sender → receiver: start or resume a transfer.
+    /// Sender → receiver: start or resume a transfer. `secret` is checked when the receiver
+    /// was started with one.
     Offer {
         id: String,
         name: String,
         size: u64,
         chunk_size: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret: Option<String>,
     },
-    /// Receiver → sender: accepted. `have` lists chunk ranges `[start, end)` already stored.
+    /// Receiver → sender: accepted. `have` lists chunk ranges `[start, end)` already stored;
+    /// `token` is a random secret that data connections must present.
     Accept {
         have: Vec<(u64, u64)>,
+        token: String,
     },
     Reject {
         reason: String,
@@ -168,6 +178,7 @@ mod tests {
     fn ctrl_roundtrip() {
         let m = Ctrl::Accept {
             have: vec![(0, 3), (5, 9)],
+            token: "t".into(),
         };
         let mut buf = Vec::new();
         send_ctrl(&mut buf, &m).unwrap();

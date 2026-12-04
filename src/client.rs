@@ -1,29 +1,39 @@
-//! Sender: offers a file, sends the missing chunks over parallel streams, then confirms the hash.
+//! Sender: offers a file, sends the missing chunks over parallel pipelined streams, then
+//! confirms the whole-file hash.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::bitmap::Bitmap;
 use crate::fileio::read_exact_at;
 use crate::hash::{hex, sha256, sha256_file};
 use crate::proto::*;
+use crate::tls::{self, Fingerprint, KnownHosts, Trust};
+use crate::transport::Conn;
 
 /// How many times one chunk is resent after the receiver reports a bad hash.
 const MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct SendOptions {
-    /// Parallel TCP data connections.
+    /// Parallel data connections.
     pub streams: usize,
     pub chunk_size: u32,
+    /// Chunks in flight per connection before waiting for an acknowledgement (1 = stop-and-wait).
+    pub window: usize,
+    pub trust: Trust,
+    /// Shared secret, for receivers started with one.
+    pub secret: Option<String>,
     /// Print a progress line to stderr.
     pub progress: bool,
     /// Stop after this many chunks, as if the connection dropped (used to test resume).
@@ -35,6 +45,9 @@ impl Default for SendOptions {
         Self {
             streams: 4,
             chunk_size: DEFAULT_CHUNK,
+            window: 8,
+            trust: Trust::KnownHosts(tls::config_dir().join("known_hosts")),
+            secret: None,
             progress: false,
             max_chunks: None,
         }
@@ -53,6 +66,10 @@ pub struct SendReport {
     pub chunks_skipped: u64,
     pub resent: u64,
     pub elapsed: Duration,
+    /// Receiver's certificate fingerprint (None for plain TCP).
+    pub fingerprint: Option<Fingerprint>,
+    /// True when this run trusted the receiver for the first time and saved it.
+    pub first_contact: bool,
 }
 
 impl SendReport {
@@ -62,11 +79,34 @@ impl SendReport {
     }
 }
 
+/// How to open connections to the receiver.
+#[derive(Clone)]
+struct Dialer {
+    addr: SocketAddr,
+    tls: Option<Arc<ClientConfig>>,
+}
+
+impl Dialer {
+    fn connect(&self) -> Result<Conn> {
+        let tcp = TcpStream::connect(self.addr)
+            .with_context(|| format!("connecting to {}", self.addr))?;
+        tcp.set_nodelay(true)?;
+        Ok(match &self.tls {
+            Some(cfg) => Box::new(StreamOwned::new(
+                ClientConnection::new(cfg.clone(), tls::server_name())?,
+                tcp,
+            )),
+            None => Box::new(tcp),
+        })
+    }
+}
+
 struct Work {
     file: File,
-    id: String,
+    token: String,
     size: u64,
     chunk_size: u32,
+    window: usize,
     queue: Vec<u64>,
     next: AtomicUsize,
     claimed: AtomicU64,
@@ -112,23 +152,86 @@ pub fn send(path: &Path, addr: impl ToSocketAddrs, opts: &SendOptions) -> Result
     ))[..ID_LEN]
         .to_string();
 
-    let mut ctrl = TcpStream::connect(addr).with_context(|| format!("connecting to {addr}"))?;
-    ctrl.set_nodelay(true)?;
-    write_hello(&mut ctrl, KIND_CONTROL)?;
-    send_ctrl(
-        &mut ctrl,
-        &Ctrl::Offer {
-            id: id.clone(),
-            name,
-            size,
-            chunk_size: opts.chunk_size,
-        },
-    )?;
-    let have = match recv_ctrl(&mut ctrl)? {
-        Ctrl::Accept { have } => have,
-        Ctrl::Reject { reason } => bail!("receiver refused the file: {reason}"),
-        other => bail!("unexpected reply {other:?}"),
+    // Who do we trust? A pinned fingerprint, one remembered from an earlier run, or (first
+    // contact) whatever the receiver presents, which is then remembered.
+    let host_key = addr.to_string();
+    let (expected, known) = match &opts.trust {
+        Trust::Plain => (None, None),
+        Trust::Pinned(fp) => (Some(*fp), None),
+        Trust::KnownHosts(file) => {
+            let k = KnownHosts::new(file);
+            (k.get(&host_key), Some(k))
+        }
     };
+    let verifier = match opts.trust {
+        Trust::Plain => None,
+        _ => Some(tls::client_config(expected)?),
+    };
+    let control_dialer = Dialer {
+        addr,
+        tls: verifier.as_ref().map(|(c, _)| c.clone()),
+    };
+
+    let mut ctrl = control_dialer.connect()?;
+    let offer = Ctrl::Offer {
+        id,
+        name,
+        size,
+        chunk_size: opts.chunk_size,
+        secret: opts.secret.clone(),
+    };
+    let negotiated = (|| -> Result<Ctrl> {
+        write_hello(&mut ctrl, KIND_CONTROL).map_err(tls::explain)?;
+        send_ctrl(&mut ctrl, &offer)?;
+        recv_ctrl(&mut ctrl)
+    })();
+    let (have, token) = match negotiated {
+        Ok(Ctrl::Accept { have, token }) => (have, token),
+        Ok(Ctrl::Reject { reason }) => bail!("receiver refused the file: {reason}"),
+        Ok(other) => bail!("unexpected reply {other:?}"),
+        Err(e) => {
+            let seen = verifier.as_ref().and_then(|(_, v)| v.seen());
+            if let (Some(want), Some(seen)) = (expected, seen) {
+                if want != seen {
+                    let (what, hint) = match &opts.trust {
+                        Trust::KnownHosts(p) => (
+                            "receiver identity changed since the last transfer!",
+                            format!(
+                                "If the receiver was reinstalled on purpose, remove its line from {}.",
+                                p.display()
+                            ),
+                        ),
+                        _ => (
+                            "receiver fingerprint does not match!",
+                            "Check the fingerprint printed by `flux serve`.".to_string(),
+                        ),
+                    };
+                    bail!(
+                        "{what}\n  expected {}\n  got      {}\n{hint}",
+                        tls::format_fingerprint(&want),
+                        tls::format_fingerprint(&seen)
+                    );
+                }
+            }
+            return Err(e.context(
+                "handshake with the receiver failed (is TLS set up the same on both sides?)",
+            ));
+        }
+    };
+    let fingerprint = verifier.as_ref().and_then(|(_, v)| v.seen());
+    let first_contact = expected.is_none() && known.is_some();
+    if let (true, Some(k), Some(fp)) = (first_contact, &known, fingerprint) {
+        k.add(&host_key, &fp)?;
+    }
+    // Data connections are pinned to exactly the certificate the control connection saw.
+    let data_dialer = Dialer {
+        addr,
+        tls: match fingerprint {
+            Some(fp) => Some(tls::client_config(Some(fp))?.0),
+            None => None,
+        },
+    };
+
     let total = chunk_count(size, opts.chunk_size);
     let queue = Bitmap::from_ranges(total, &have).missing();
     let skipped = total - queue.len() as u64;
@@ -141,9 +244,10 @@ pub fn send(path: &Path, addr: impl ToSocketAddrs, opts: &SendOptions) -> Result
 
     let work = Arc::new(Work {
         file: File::open(path)?,
-        id,
+        token,
         size,
         chunk_size: opts.chunk_size,
+        window: opts.window.max(1),
         next: AtomicUsize::new(0),
         claimed: AtomicU64::new(0),
         max_chunks: opts.max_chunks,
@@ -157,9 +261,13 @@ pub fn send(path: &Path, addr: impl ToSocketAddrs, opts: &SendOptions) -> Result
     let workers: Vec<_> = (0..streams)
         .filter(|_| !work.queue.is_empty())
         .map(|_| {
-            let w = Arc::clone(&work);
+            let (w, d) = (Arc::clone(&work), data_dialer.clone());
             thread::spawn(move || {
-                let r = stream_chunks(addr, &w);
+                let r = d.connect().and_then(|mut s| {
+                    let r = stream_chunks(&mut s, &w);
+                    s.close();
+                    r
+                });
                 if r.is_err() {
                     w.stop.store(true, Ordering::Relaxed);
                 }
@@ -175,21 +283,21 @@ pub fn send(path: &Path, addr: impl ToSocketAddrs, opts: &SendOptions) -> Result
         thread::spawn(move || progress_loop(&w, &done, base, started))
     });
 
-    let mut first_err = None;
+    let first_err = Mutex::new(None);
     for h in workers {
         if let Err(e) = h
             .join()
             .map_err(|_| anyhow!("sender thread panicked"))
             .and_then(|r| r)
         {
-            first_err.get_or_insert(e);
+            first_err.lock().unwrap().get_or_insert(e);
         }
     }
     done.store(true, Ordering::Relaxed);
     if let Some(r) = reporter {
         let _ = r.join();
     }
-    if let Some(e) = first_err {
+    if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e.context("transfer interrupted; run the same command again to resume"));
     }
 
@@ -202,7 +310,9 @@ pub fn send(path: &Path, addr: impl ToSocketAddrs, opts: &SendOptions) -> Result
             sha256: sha.clone(),
         },
     )?;
-    match recv_ctrl(&mut ctrl)? {
+    let reply = recv_ctrl(&mut ctrl)?;
+    ctrl.close();
+    match reply {
         Ctrl::Done { name, sha256 } if sha256.eq_ignore_ascii_case(&sha) => Ok(SendReport {
             remote_name: name,
             sha256: sha,
@@ -212,6 +322,8 @@ pub fn send(path: &Path, addr: impl ToSocketAddrs, opts: &SendOptions) -> Result
             chunks_skipped: skipped,
             resent: work.resent.load(Ordering::Relaxed),
             elapsed: started.elapsed(),
+            fingerprint,
+            first_contact,
         }),
         Ctrl::Done { sha256, .. } => {
             bail!("receiver stored a different file (sha256 {sha256}, expected {sha})")
@@ -221,59 +333,75 @@ pub fn send(path: &Path, addr: impl ToSocketAddrs, opts: &SendOptions) -> Result
     }
 }
 
-fn stream_chunks(addr: SocketAddr, w: &Work) -> Result<()> {
-    let mut s = TcpStream::connect(addr)?;
-    s.set_nodelay(true)?;
-    write_hello(&mut s, KIND_DATA)?;
-    s.write_all(w.id.as_bytes())?;
+/// Sends chunks over one connection, keeping up to `window` of them unacknowledged.
+/// Acks come back in send order, so a queue of in-flight indexes matches them up. A chunk the
+/// receiver reports as corrupted is re-read from disk and sent again.
+fn stream_chunks(s: &mut Conn, w: &Work) -> Result<()> {
+    write_hello(s, KIND_DATA).map_err(tls::explain)?;
+    s.write_all(w.token.as_bytes())?;
     let mut buf = vec![0u8; w.chunk_size as usize];
+    let mut in_flight: VecDeque<(u64, u32)> = VecDeque::with_capacity(w.window);
+    let mut retry: Vec<(u64, u32)> = Vec::new();
     let mut status = [0u8; 1];
     loop {
-        if w.stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        if let Some(max) = w.max_chunks {
-            if w.claimed.fetch_add(1, Ordering::Relaxed) >= max {
-                w.stop.store(true, Ordering::Relaxed);
-                bail!("stopped after {max} chunks (--max-chunks)");
-            }
-        }
-        let i = w.next.fetch_add(1, Ordering::Relaxed);
-        let Some(&index) = w.queue.get(i) else { break };
-        let len = chunk_len(w.size, w.chunk_size, index) as usize;
-        let chunk = &mut buf[..len];
-        read_exact_at(&w.file, chunk, index * w.chunk_size as u64)?;
-        let header = ChunkHeader {
-            index,
-            len: len as u32,
-            sha256: sha256(chunk),
-        }
-        .encode();
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            s.write_all(&header)?;
+        // Fill the window.
+        while in_flight.len() < w.window && !w.stop.load(Ordering::Relaxed) {
+            let (index, attempt) = match retry.pop() {
+                Some(r) => r,
+                None => {
+                    if let Some(max) = w.max_chunks {
+                        if w.claimed.fetch_add(1, Ordering::Relaxed) >= max {
+                            w.stop.store(true, Ordering::Relaxed);
+                            bail!("stopped after {max} chunks (--max-chunks)");
+                        }
+                    }
+                    match w.queue.get(w.next.fetch_add(1, Ordering::Relaxed)) {
+                        Some(&i) => (i, 1),
+                        None => break,
+                    }
+                }
+            };
+            let len = chunk_len(w.size, w.chunk_size, index) as usize;
+            let chunk = &mut buf[..len];
+            read_exact_at(&w.file, chunk, index * w.chunk_size as u64)?;
+            s.write_all(
+                &ChunkHeader {
+                    index,
+                    len: len as u32,
+                    sha256: sha256(chunk),
+                }
+                .encode(),
+            )?;
             s.write_all(chunk)?;
-            s.read_exact(&mut status)?;
-            match status[0] {
-                STATUS_OK => break,
-                STATUS_BAD_HASH if attempt < MAX_ATTEMPTS => {
-                    w.resent.fetch_add(1, Ordering::Relaxed);
-                }
-                STATUS_BAD_HASH => {
-                    bail!("chunk {index} failed its hash check {MAX_ATTEMPTS} times")
-                }
-                _ => bail!("receiver rejected chunk {index}"),
-            }
+            s.flush()?;
+            in_flight.push_back((index, attempt));
         }
-        w.bytes.fetch_add(len as u64, Ordering::Relaxed);
-        w.sent.fetch_add(1, Ordering::Relaxed);
+        // Collect one acknowledgement (or stop when nothing is outstanding).
+        let Some((index, attempt)) = in_flight.pop_front() else {
+            break;
+        };
+        s.read_exact(&mut status).map_err(tls::explain)?;
+        match status[0] {
+            STATUS_OK => {
+                w.bytes.fetch_add(
+                    chunk_len(w.size, w.chunk_size, index) as u64,
+                    Ordering::Relaxed,
+                );
+                w.sent.fetch_add(1, Ordering::Relaxed);
+            }
+            STATUS_BAD_HASH if attempt < MAX_ATTEMPTS => {
+                w.resent.fetch_add(1, Ordering::Relaxed);
+                retry.push((index, attempt + 1));
+            }
+            STATUS_BAD_HASH => bail!("chunk {index} failed its hash check {MAX_ATTEMPTS} times"),
+            _ => bail!("receiver rejected chunk {index}"),
+        }
+    }
+    if w.stop.load(Ordering::Relaxed) && w.next.load(Ordering::Relaxed) < w.queue.len() {
+        return Ok(()); // another stream failed; its error is the one reported
     }
     s.write_all(&ChunkHeader::end().encode())?;
     s.flush()?;
-    // Wait for the receiver to close its side so every chunk is surely processed.
-    let _ = s.shutdown(std::net::Shutdown::Write);
-    let _ = s.read(&mut status);
     Ok(())
 }
 

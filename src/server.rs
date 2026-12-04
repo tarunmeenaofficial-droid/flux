@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 
 use crate::bitmap::Bitmap;
@@ -17,11 +19,15 @@ use crate::fileio::write_all_at;
 use crate::hash::{hex, sha256, sha256_file};
 use crate::names::{sanitize, unique_path};
 use crate::proto::*;
+use crate::tls::{Identity, TLS_RECORD_HANDSHAKE};
+use crate::transport::Conn;
 
-/// Progress is written to disk at most this often (and always when the last chunk arrives).
+/// Progress is written to disk at most this often (and always when a data stream ends).
 const SAVE_EVERY: Duration = Duration::from_millis(200);
 /// Folder inside the receive folder that holds partial files and their resume state.
 pub const WORK_DIR: &str = ".flux";
+/// A connection must send its first bytes within this time.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Server {
     listener: TcpListener,
@@ -32,7 +38,13 @@ struct Shared {
     dir: PathBuf,
     work: PathBuf,
     verbose: bool,
+    tls: Option<Arc<ServerConfig>>,
+    allow_plain: bool,
+    secret: Option<String>,
+    /// Open transfers by id (one per file being received).
     transfers: Mutex<HashMap<String, Arc<Transfer>>>,
+    /// Data-connection tokens handed out to live control sessions.
+    sessions: Mutex<HashMap<String, Arc<Transfer>>>,
 }
 
 struct Transfer {
@@ -62,6 +74,7 @@ struct SavedState {
 
 impl Server {
     /// Binds the listener and prepares `dir` (created if missing) to receive files.
+    /// Accepts plain TCP until [`Server::tls`] is called.
     pub fn bind(addr: impl ToSocketAddrs, dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
         let work = dir.join(WORK_DIR);
@@ -71,16 +84,37 @@ impl Server {
             dir,
             work,
             verbose: false,
+            tls: None,
+            allow_plain: true,
+            secret: None,
             transfers: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
         });
         Ok(Self { listener, shared })
     }
 
+    fn cfg(&mut self) -> &mut Shared {
+        Arc::get_mut(&mut self.shared).expect("configure before running")
+    }
+
+    /// Serve TLS 1.3 with this identity. Plain TCP is then refused unless `allow_plain`.
+    pub fn tls(mut self, identity: &Identity, allow_plain: bool) -> Result<Self> {
+        let cfg = identity.server_config()?;
+        let s = self.cfg();
+        s.tls = Some(cfg);
+        s.allow_plain = allow_plain;
+        Ok(self)
+    }
+
+    /// Only accept offers that carry this secret.
+    pub fn secret(mut self, secret: Option<String>) -> Self {
+        self.cfg().secret = secret;
+        self
+    }
+
     /// Print one line per finished or failed transfer.
     pub fn verbose(mut self, on: bool) -> Self {
-        Arc::get_mut(&mut self.shared)
-            .expect("not running yet")
-            .verbose = on;
+        self.cfg().verbose = on;
         self
     }
 
@@ -99,23 +133,7 @@ impl Server {
                 let peer = stream.peer_addr().ok();
                 if let Err(e) = handle(stream, &shared) {
                     if shared.verbose {
-                        let dropped = e.chain().any(|c| {
-                            c.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                                matches!(
-                                    io.kind(),
-                                    std::io::ErrorKind::UnexpectedEof
-                                        | std::io::ErrorKind::ConnectionReset
-                                )
-                            })
-                        });
-                        let who = peer.map_or_else(|| "sender".to_string(), |p| p.to_string());
-                        if dropped {
-                            eprintln!(
-                                "flux: {who} disconnected; received chunks are kept for resume"
-                            );
-                        } else {
-                            eprintln!("flux: {who}: {e:#}");
-                        }
+                        log_error(peer, &e);
                     }
                 }
             });
@@ -131,31 +149,113 @@ impl Server {
     }
 }
 
-fn handle(mut stream: TcpStream, shared: &Arc<Shared>) -> Result<()> {
-    stream.set_nodelay(true)?;
-    match read_hello(&mut stream)? {
-        KIND_CONTROL => control(stream, shared),
-        KIND_DATA => data(stream, shared),
-        k => bail!("unknown connection kind {k}"),
+fn log_error(peer: Option<SocketAddr>, e: &anyhow::Error) {
+    let dropped = e.chain().any(|c| {
+        c.downcast_ref::<io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+            )
+        })
+    });
+    let who = peer.map_or_else(|| "sender".to_string(), |p| p.to_string());
+    if dropped {
+        eprintln!("flux: {who} disconnected; received chunks are kept for resume");
+    } else {
+        eprintln!("flux: {who}: {e:#}");
     }
 }
 
-fn control(mut s: TcpStream, shared: &Arc<Shared>) -> Result<()> {
+fn handle(stream: TcpStream, shared: &Arc<Shared>) -> Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let mut first = [0u8; 1];
+    if stream.peek(&mut first)? == 0 {
+        return Ok(());
+    }
+    let tls = first[0] == TLS_RECORD_HANDSHAKE;
+    let mut conn: Conn = if tls {
+        let cfg = shared
+            .tls
+            .clone()
+            .ok_or_else(|| anyhow!("TLS connection, but this receiver has no identity"))?;
+        Box::new(StreamOwned::new(
+            ServerConnection::new(cfg)?,
+            stream.try_clone()?,
+        ))
+    } else {
+        Box::new(stream.try_clone()?)
+    };
+    let kind = read_hello(&mut conn)?;
+    stream.set_read_timeout(None)?;
+    if !tls && !shared.allow_plain {
+        if kind == KIND_CONTROL {
+            let _ = send_ctrl(
+                &mut conn,
+                &Ctrl::Reject {
+                    reason: "this receiver only accepts TLS".into(),
+                },
+            );
+        } else {
+            let _ = conn.write_all(&[STATUS_REJECTED]);
+        }
+        conn.close();
+        bail!("refused a plain-TCP connection (TLS required)");
+    }
+    let result = match kind {
+        KIND_CONTROL => control(&mut conn, shared),
+        KIND_DATA => data(&mut conn, shared),
+        k => Err(anyhow!("unknown connection kind {k}")),
+    };
+    conn.close();
+    result
+}
+
+/// Removes the session token when the control connection ends, however it ends.
+struct SessionGuard<'a>(&'a Shared, String);
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.sessions.lock().unwrap().remove(&self.1);
+    }
+}
+
+fn control(s: &mut Conn, shared: &Arc<Shared>) -> Result<()> {
     let started = Instant::now();
     let Ctrl::Offer {
         id,
         name,
         size,
         chunk_size,
-    } = recv_ctrl(&mut s)?
+        secret,
+    } = recv_ctrl(s)?
     else {
         bail!("expected an offer");
     };
+    if let Some(want) = &shared.secret {
+        // Compare digests so the time taken doesn't depend on where the strings differ.
+        let ok = secret.as_deref().is_some_and(|got| {
+            let (a, b) = (sha256(got.as_bytes()), sha256(want.as_bytes()));
+            a.iter()
+                .zip(b.iter())
+                .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+                == 0
+        });
+        if !ok {
+            send_ctrl(
+                s,
+                &Ctrl::Reject {
+                    reason: "wrong or missing secret".into(),
+                },
+            )?;
+            bail!("offer with a wrong secret");
+        }
+    }
     let t = match open_transfer(shared, &id, &name, size, chunk_size) {
         Ok(t) => t,
         Err(e) => {
             send_ctrl(
-                &mut s,
+                s,
                 &Ctrl::Reject {
                     reason: format!("{e:#}"),
                 },
@@ -163,12 +263,24 @@ fn control(mut s: TcpStream, shared: &Arc<Shared>) -> Result<()> {
             return Err(e);
         }
     };
+    let mut raw = [0u8; TOKEN_LEN / 2];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| anyhow!("system random number generator failed"))?;
+    let token = hex(&raw);
+    shared
+        .sessions
+        .lock()
+        .unwrap()
+        .insert(token.clone(), Arc::clone(&t));
+    let _guard = SessionGuard(shared, token.clone());
+
     let have = t.progress.lock().unwrap().done.ranges();
-    send_ctrl(&mut s, &Ctrl::Accept { have })?;
+    send_ctrl(s, &Ctrl::Accept { have, token })?;
 
     // The sender only says Finish once every chunk was acknowledged. If it disconnects
     // instead, the partial file and its state stay on disk for a later resume.
-    let Ctrl::Finish { sha256: want } = recv_ctrl(&mut s)? else {
+    let Ctrl::Finish { sha256: want } = recv_ctrl(s)? else {
         bail!("expected finish");
     };
     match finalize(shared, t, &want) {
@@ -185,11 +297,11 @@ fn control(mut s: TcpStream, shared: &Arc<Shared>) -> Result<()> {
                     size as f64 / 1048576.0
                 );
             }
-            send_ctrl(&mut s, &Ctrl::Done { name, sha256: got })
+            send_ctrl(s, &Ctrl::Done { name, sha256: got })
         }
         Err(e) => {
             send_ctrl(
-                &mut s,
+                s,
                 &Ctrl::Error {
                     reason: format!("{e:#}"),
                 },
@@ -302,6 +414,11 @@ fn finalize(shared: &Shared, t: Arc<Transfer>, want: &str) -> Result<(PathBuf, S
 
     let mut map = shared.transfers.lock().unwrap();
     map.remove(&t.id);
+    shared
+        .sessions
+        .lock()
+        .unwrap()
+        .retain(|_, v| !Arc::ptr_eq(v, &t));
     // Data connections drop their handle right after their last chunk; wait for that so the
     // file is closed before it is renamed (required on Windows).
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -327,22 +444,23 @@ fn finalize(shared: &Shared, t: Arc<Transfer>, want: &str) -> Result<(PathBuf, S
     Ok((dest, got))
 }
 
-fn data(mut s: TcpStream, shared: &Arc<Shared>) -> Result<()> {
-    let mut id = [0u8; ID_LEN];
-    s.read_exact(&mut id)?;
-    let id = String::from_utf8_lossy(&id).into_owned();
-    let Some(t) = shared.transfers.lock().unwrap().get(&id).cloned() else {
+fn data(s: &mut Conn, shared: &Arc<Shared>) -> Result<()> {
+    let mut token = [0u8; TOKEN_LEN];
+    s.read_exact(&mut token)?;
+    let token = String::from_utf8_lossy(&token).into_owned();
+    let Some(t) = shared.sessions.lock().unwrap().get(&token).cloned() else {
         s.write_all(&[STATUS_REJECTED])?;
-        bail!("data for unknown transfer {id}");
+        s.flush()?;
+        bail!("data connection with an unknown session token");
     };
-    let result = receive_chunks(&mut s, &t);
+    let result = receive_chunks(s, &t);
     // However the stream ended (done, dropped, refused), persist progress for a resume.
     let p = t.progress.lock().unwrap();
     let saved = t.save(&p.done);
     result.and(saved)
 }
 
-fn receive_chunks(s: &mut TcpStream, t: &Transfer) -> Result<()> {
+fn receive_chunks(s: &mut Conn, t: &Transfer) -> Result<()> {
     let mut buf = Vec::new();
     let mut hdr = [0u8; ChunkHeader::SIZE];
     loop {
@@ -353,6 +471,7 @@ fn receive_chunks(s: &mut TcpStream, t: &Transfer) -> Result<()> {
         }
         if h.index >= t.chunks || h.len != chunk_len(t.size, t.chunk_size, h.index) {
             s.write_all(&[STATUS_REJECTED])?;
+            s.flush()?;
             bail!(
                 "chunk {} with length {} does not fit the transfer",
                 h.index,
@@ -361,20 +480,20 @@ fn receive_chunks(s: &mut TcpStream, t: &Transfer) -> Result<()> {
         }
         buf.resize(h.len as usize, 0);
         s.read_exact(&mut buf)?;
-        if sha256(&buf) != h.sha256 {
-            s.write_all(&[STATUS_BAD_HASH])?;
-            continue;
-        }
-        write_all_at(&t.file, &buf, h.index * t.chunk_size as u64)?;
-        {
+        let status = if sha256(&buf) != h.sha256 {
+            STATUS_BAD_HASH
+        } else {
+            write_all_at(&t.file, &buf, h.index * t.chunk_size as u64)?;
             let mut p = t.progress.lock().unwrap();
             p.done.set(h.index);
             if p.done.is_complete() || p.last_save.elapsed() >= SAVE_EVERY {
                 t.save(&p.done)?;
                 p.last_save = Instant::now();
             }
-        }
-        s.write_all(&[STATUS_OK])?;
+            STATUS_OK
+        };
+        s.write_all(&[status])?;
+        s.flush()?;
     }
 }
 

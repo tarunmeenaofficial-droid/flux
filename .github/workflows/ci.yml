@@ -38,11 +38,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Loopback benchmark (1 GiB)
+      - name: Benchmark (loopback + emulated 100 ms link)
         run: |
           cargo build --release
-          echo "### Loopback benchmark ($(nproc) vCPU GitHub runner)" >> "$GITHUB_STEP_SUMMARY"
-          ./target/release/flux bench --size-mib 1024 --streams 1,2,4,8 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "### FLUX benchmark ($(nproc) vCPU GitHub runner)" >> "$GITHUB_STEP_SUMMARY"
+          ./target/release/flux bench --size-mib 512 --link-size-mib 128 --svg benchmark.svg | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-chart
+          path: benchmark.svg
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
