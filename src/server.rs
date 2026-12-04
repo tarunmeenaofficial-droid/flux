@@ -101,12 +101,18 @@ impl Server {
                     if shared.verbose {
                         let dropped = e.chain().any(|c| {
                             c.downcast_ref::<std::io::Error>().is_some_and(|io| {
-                                matches!(io.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset)
+                                matches!(
+                                    io.kind(),
+                                    std::io::ErrorKind::UnexpectedEof
+                                        | std::io::ErrorKind::ConnectionReset
+                                )
                             })
                         });
                         let who = peer.map_or_else(|| "sender".to_string(), |p| p.to_string());
                         if dropped {
-                            eprintln!("flux: {who} disconnected; received chunks are kept for resume");
+                            eprintln!(
+                                "flux: {who} disconnected; received chunks are kept for resume"
+                            );
                         } else {
                             eprintln!("flux: {who}: {e:#}");
                         }
